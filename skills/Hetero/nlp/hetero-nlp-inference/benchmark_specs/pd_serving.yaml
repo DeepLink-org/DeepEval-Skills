@@ -1,0 +1,85 @@
+schema_version: "1.0"
+
+benchmark:
+  spec_id: inference.pd_serving
+  spec_version: "1.0.0"
+  case_schema_version: "1"
+  display_name: PD异构混推推理服务
+
+case:
+  dimensions:
+    - name: mode
+      type: string
+      enum: [pd, metax, ascend]
+    - name: prompt_tokens
+      type: integer
+      minimum: 8
+    - name: max_tokens
+      type: integer
+      minimum: 1
+    - name: concurrency
+      type: integer
+      minimum: 1
+  metrics:
+    - name: ttft_ms
+      unit: ms
+      direction: lower_is_better
+      required: true
+    - name: tpot_ms
+      unit: ms
+      direction: lower_is_better
+      required: true
+    - name: e2e_ms
+      unit: ms
+      direction: lower_is_better
+      required: true
+    - name: output_tok_per_s
+      unit: tok/s
+      direction: higher_is_better
+      required: true
+    - name: ok_requests
+      unit: count
+      direction: higher_is_better
+      required: true
+    - name: failed_requests
+      unit: count
+      direction: lower_is_better
+      required: true
+
+summary_metrics:
+  - name: pd_ttft_ms
+    unit: ms
+    direction: lower_is_better
+    required: true
+  - name: pd_tpot_ms
+    unit: ms
+    direction: lower_is_better
+    required: true
+  - name: pd_e2e_ms
+    unit: ms
+    direction: lower_is_better
+    required: true
+  - name: pd_output_tok_per_s
+    unit: tok/s
+    direction: higher_is_better
+    required: true
+  - name: pd_ok_requests
+    unit: count
+    direction: higher_is_better
+    required: true
+  - name: pd_failed_requests
+    unit: count
+    direction: lower_is_better
+    required: true
+  - name: metax_ttft_ms
+    unit: ms
+    direction: lower_is_better
+    required: false
+  - name: ascend_ttft_ms
+    unit: ms
+    direction: lower_is_better
+    required: false
+  - name: pd_ttft_over_best_baseline_ms
+    unit: ms
+    direction: lower_is_better
+    required: false

@@ -1,0 +1,79 @@
+# PD 异构混推推理服务 profile（DeepSeek-V2-Lite-Chat, MetaX Prefill + Ascend Decode）
+# 契约：kind=inference_service；不得包含 BenchmarkSpec 字段（case/metrics/dimensions 等）。
+kind: inference_service
+
+metadata:
+  name: pd-dsv2lite
+  display_name: PD异构混推 DeepSeek-V2-Lite-Chat
+  description: >
+    Prefill 落在 MetaX C500（vllm-metax 0.20.0），Decode 落在 Ascend 910B
+    （vllm-ascend v0.23.0），KV cache 经 DLSlime RDMA 跨机传输，
+    对外由运行在 MetaX 侧的 proxy_pd.py 提供统一 OpenAI 兼容入口。
+  version: "1.0.0"
+
+runtime:
+  control_node: 可 SSH 双机的控制节点（如 jinglu_root，需 python3 + paramiko）
+  entrypoint: scripts/pd_serve.py
+  serve_actions:
+    start: "python pd_serve.py --start"
+    stop: "python pd_serve.py --stop"
+    status: "python pd_serve.py --status"
+  health_check: http://<mux_host>:8300/v1/models
+  ready_timeout_s: 540
+
+resources:
+  prefill:
+    chip: MetaX C500
+    accelerators: 1
+    device_env: CUDA_VISIBLE_DEVICES=2
+    container: vllm-pd-metax
+    image: cr.metax-tech.com/public-ai-release/maca/vllm-metax:0.20.0-maca.ai3.7.0.107-torch2.8-py312-ubuntu22.04-amd64
+  decode:
+    chip: Ascend 910B
+    accelerators: 1
+    device_env: ASCEND_RT_VISIBLE_DEVICES=5
+    container: vllm-pd-ascend
+    image: quay.nju.edu.cn/ascend/vllm-ascend:v0.23.0
+    privileged: true
+  interconnect:
+    type: RDMA RoCEv2
+    nic_prefill: mlx5_bond_0
+    nic_decode: mlx5_0
+    gid_index: 3
+
+model:
+  name: DeepSeek-V2-Lite-Chat
+  served_name: dsv2lite
+  path: /work/DeepSeek-V2-Lite-Chat
+  tensor_parallel_size: 1
+  max_model_len: 4096
+  block_size: 128
+  kv_cache_layout:
+    page_size_bytes: 147456
+    prefill_parts: [packed_latent]
+    prefill_dims: [576]
+    decode_parts: [kv_lora, k_rope]
+    decode_dims: [512, 64]
+
+engine:
+  name: vllm
+  role_split: prefill_on_metax_decode_on_ascend
+  extra_args: >-
+    --enforce-eager --disable-hybrid-kv-cache-manager --trust-remote-code
+    --gpu-memory-utilization 0.55 --max-num-batched-tokens 8192
+    --long-prefill-token-threshold 4096
+  kv_transfer:
+    connector: DLSlimeConnector
+    module_path: vllm_dlslime_connector
+    control_port: 29880
+    max_blocks: 32
+    timeout_s: 150
+
+api:
+  style: openai_completions
+  proxy:
+    host: metax
+    port: 8300
+    script: proxy_pd.py
+  prefill_direct: "<mux_host>:8100"
+  decode_direct: "<asc_host>:8200"
