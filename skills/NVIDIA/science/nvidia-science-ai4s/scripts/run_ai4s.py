@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Deterministic single-operator runner for the external ai4s_operator tool.
+"""Deterministic runner for the external ai4s_operator tool.
 
-Runs benchmark_operator.py per operator (golden -> validate -> performance),
-mirroring the single_test layout: one accuracy JSON and one perf JSON per op.
-No batch/multi-GPU sharding. Clears the output directory first (freshness) and
-stamps a run-token marker tied to AIBENCH_WORKLOAD_FINGERPRINT.
+Two engines, both reuse-only on the canonical CPU golden (never self-generate):
+  --engine batch (default): benchmark_batch.py. Single visible GPU -> one batch
+    process (validate then performance). Multiple visible GPUs -> run_multi_gpu_batch.sh
+    round-robin sharding, one batch process per GPU. Nested output layout.
+  --engine single: benchmark_operator.py per operator, flat accuracy/<Op>.json +
+    perf/<Op>.json (debug / single_test layout).
+
+Clears the output directory first (freshness) and stamps a run-token marker tied
+to AIBENCH_WORKLOAD_FINGERPRINT. Operator subset via --operators / AI4S_OPERATORS.
 """
 
 from __future__ import annotations
@@ -82,12 +87,127 @@ def _canonical_golden(baseline: Path, dtype: str, scope: str, name: str):
     return cand, "ok"
 
 
-def _run(cmd, cwd, timeout):
+def _run(cmd, cwd, timeout, env=None):
     try:
-        return subprocess.run(cmd, cwd=str(cwd), env=dict(os.environ),
+        return subprocess.run(cmd, cwd=str(cwd), env=env or dict(os.environ),
                               timeout=timeout, check=False).returncode
     except subprocess.TimeoutExpired:
         return 124
+
+
+def _visible_devices():
+    """Physical GPU ids allocated to this task (scheduler sets CUDA_VISIBLE_DEVICES)."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    return [x.strip() for x in cvd.split(",") if x.strip()] if cvd else []
+
+
+def _write_sidecars(out: Path, started: float, ok: int, total: int, missing: dict,
+                    dtype: str, scope: str):
+    duration = time.time() - started
+    token = os.environ.get("AIBENCH_WORKLOAD_FINGERPRINT", "")
+    (out / "aibench_run_token.txt").write_text(
+        f"{token} {started:.6f} {duration:.6f} {ok}/{total}\n", encoding="utf-8")
+    if missing:
+        (out / "missing_golden.json").write_text(
+            json.dumps({"dtype": dtype, "scope": scope, "missing": missing},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _run_single(args, golden_paths, ops, pytorch, scope, started, missing):
+    """Single-operator engine: flat accuracy/<Op>.json + perf/<Op>.json."""
+    runner = pytorch / "benchmark_operator.py"
+    acc_dir = args.output_dir / "accuracy"
+    perf_dir = args.output_dir / "perf"
+    for d in (acc_dir, perf_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    bw = ["--with-backward"] if args.with_backward else []
+    print(f"[single] GPU validate+performance for {len(golden_paths)} operators", flush=True)
+    ok = 0
+    for op, g in golden_paths.items():
+        name = op.stem
+        common = [sys.executable, str(runner), "--file", str(op),
+                  "--dtype", args.dtype, "--accept-grade", args.accept_grade] + bw
+        rc_v = _run(common + ["--mode", "validate", "--device", "cuda",
+                              "--golden", str(g), "--output", str(acc_dir / f"{name}.json")],
+                    pytorch, args.timeout)
+        rc_p = _run(common + ["--mode", "performance", "--device", "cuda",
+                              "--golden", str(g), "--warmup", str(args.warmup),
+                              "--iterations", str(args.iterations),
+                              "--execution-mode", "cuda_graph", "--graph-fallback", "eager",
+                              "--output", str(perf_dir / f"{name}.json")],
+                    pytorch, args.timeout)
+        if rc_v in (0, 2) and rc_p == 0:
+            ok += 1
+        print(f"  {name}: validate={rc_v} perf={rc_p}", flush=True)
+    return ok
+
+
+def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
+    """Batch engine: benchmark_batch.py (1 GPU) or run_multi_gpu_batch.sh (>1 GPU).
+
+    Reuse-only: validate + performance phases with --golden-dir; never --mode all
+    (which would self-generate missing goldens). Ops without a compatible canonical
+    golden are pre-filtered out and reported, not regenerated.
+    """
+    out = args.output_dir
+    golden_dir = args.golden_baseline / args.dtype / scope
+    selected = list(golden_paths.keys())
+    devs = _visible_devices()
+    bw = ["--with-backward"] if args.with_backward else []
+
+    if len(devs) > 1:
+        # Multi-GPU round-robin sharding via the tool's external script.
+        sh = pytorch / "run_multi_gpu_batch.sh"
+        op_dir = out / "_selected_operators"
+        op_dir.mkdir(parents=True, exist_ok=True)
+        for op in selected:
+            link = op_dir / op.name
+            if not link.exists():
+                link.symlink_to(op)
+        env = {**os.environ,
+               "SKIP_GOLDEN": "1", "GOLDEN_DIR": str(golden_dir),
+               "SKIP_ACCURACY_GATE": "1",
+               "WITH_BACKWARD": "1" if args.with_backward else "0",
+               "EXECUTION_MODE": "cuda_graph", "GRAPH_FALLBACK": "eager"}
+        cmd = ["bash", str(sh), str(op_dir), str(out), args.dtype,
+               args.accept_grade, ",".join(devs)]
+        print(f"[batch] multi-GPU sharding across {len(devs)} GPUs ({','.join(devs)}) "
+              f"for {len(selected)} operators", flush=True)
+        rc = _run(cmd, pytorch, args.timeout, env=env)
+        print(f"[batch] run_multi_gpu_batch.sh exit={rc} "
+              f"(below-grade also exits 1; judge by perf files)", flush=True)
+    else:
+        # Single-GPU batch: validate then performance, reuse-only.
+        batch = pytorch / "benchmark_batch.py"
+        op_list = out / "_operator_list.txt"
+        op_list.write_text("\n".join(op.name for op in selected) + "\n", encoding="utf-8")
+        common = [sys.executable, str(batch),
+                  "--operator-dir", str(args.tool_root / "operators"),
+                  "--operator-list", str(op_list),
+                  "--device", "cuda", "--dtype", args.dtype,
+                  "--accept-grade", args.accept_grade,
+                  "--golden-dir", str(golden_dir), "--output-dir", str(out)] + bw
+        print(f"[batch] single-GPU batch for {len(selected)} operators", flush=True)
+        rc_v = _run(common + ["--mode", "validate"], pytorch, args.timeout)
+        rc_p = _run(common + ["--mode", "performance", "--skip-accuracy-gate",
+                              "--warmup", str(args.warmup), "--iterations", str(args.iterations),
+                              "--execution-mode", "cuda_graph", "--graph-fallback", "eager"],
+                    pytorch, args.timeout)
+        print(f"[batch] validate exit={rc_v} performance exit={rc_p} "
+              f"(below-grade also exits 1; judge by perf files)", flush=True)
+
+    # Count produced perf JSONs (batch exit code is not a reliable success signal).
+    perf_files = list(out.glob("**/perf/cuda/*/*/*.json")) + list(out.glob("**/perf/cuda/*/*.json"))
+    ok = sum(1 for p in perf_files if _perf_success(p))
+    return ok
+
+
+def _perf_success(path: Path) -> bool:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return d.get("status") == "success" and bool(d.get("metrics", {}).get("kernel_time_us"))
 
 
 def main() -> int:
@@ -106,20 +226,19 @@ def main() -> int:
     parser.add_argument("--operators", default=None,
                         help="comma-separated operator names (file stems) to run; "
                              "default: env AI4S_OPERATORS, or 'all' for the full set")
+    parser.add_argument("--engine", choices=("batch", "single"), default="batch",
+                        help="batch (default): benchmark_batch.py, multi-GPU sharding when >1 "
+                             "visible GPU; single: benchmark_operator.py per op (flat layout)")
     args = parser.parse_args()
 
     pytorch = args.tool_root / "pytorch"
-    runner = pytorch / "benchmark_operator.py"
-    if not runner.is_file():
+    if not (pytorch / "benchmark_operator.py").is_file():
         print(f"ai4s tool not found at {pytorch}", file=sys.stderr)
         return 2
 
     if args.output_dir.exists():
         shutil.rmtree(args.output_dir)
-    acc_dir = args.output_dir / "accuracy"
-    perf_dir = args.output_dir / "perf"
-    for d in (acc_dir, perf_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
 
     ops = _operators(args.tool_root)
     selection = args.operators if args.operators is not None else os.environ.get("AI4S_OPERATORS", "all")
@@ -127,15 +246,14 @@ def main() -> int:
     if not ops:
         print(f"no operators selected (selection={selection!r})", file=sys.stderr)
         return 2
-    print(f"[select] {len(ops)} operators (selection={selection!r})", flush=True)
+    print(f"[select] {len(ops)} operators (selection={selection!r}, engine={args.engine})", flush=True)
 
-    bw = ["--with-backward"] if args.with_backward else []
     scope = "forward_backward" if args.with_backward else "forward"
     started = time.time()
 
-    # Phase 1: resolve canonical CPU golden from the baseline ONLY (never generate).
-    # An operator without a valid aligned golden is skipped and reported, so a
-    # domestic chip can never substitute its own unaligned CPU reference.
+    # Resolve canonical CPU golden from the baseline ONLY (never generate). An
+    # operator without a valid aligned golden is skipped and reported, so a domestic
+    # chip can never substitute its own unaligned CPU reference.
     golden_paths = {}
     missing = {}
     for op in ops:
@@ -144,46 +262,23 @@ def main() -> int:
             golden_paths[op] = path
         else:
             missing[op.stem] = reason
-    print(f"[phase 1] canonical golden: {len(golden_paths)} reused, "
-          f"{len(missing)} skipped (no aligned baseline golden; not self-generated)", flush=True)
-    if missing:
-        for name, reason in sorted(missing.items()):
-            print(f"  {name}: skip ({reason})", flush=True)
-        (args.output_dir / "missing_golden.json").write_text(
-            json.dumps({"dtype": args.dtype, "scope": scope, "missing": missing},
-                       ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[golden] canonical: {len(golden_paths)} reused, {len(missing)} skipped "
+          f"(no aligned baseline golden; not self-generated)", flush=True)
+    for name, reason in sorted(missing.items()):
+        print(f"  {name}: skip ({reason})", flush=True)
     if not golden_paths:
+        _write_sidecars(args.output_dir, started, 0, len(ops), missing, args.dtype, scope)
         print("no canonical golden for any selected operator; "
               "build the baseline on the reference CPU first", file=sys.stderr)
         return 2
 
-    # Phase 2: GPU validate + performance for operators with a valid golden.
-    print(f"[phase 2] GPU validate+performance for {len(golden_paths)} operators", flush=True)
-    ok = 0
-    for op, g in golden_paths.items():
-        name = op.stem
-        common = [sys.executable, str(runner), "--file", str(op),
-                  "--dtype", args.dtype, "--accept-grade", args.accept_grade] + bw
-        rc_v = _run(common + ["--mode", "validate", "--device", "cuda",
-                              "--golden", str(g), "--output", str(acc_dir / f"{name}.json")],
-                    pytorch, args.timeout)
-        rc_p = _run(common + ["--mode", "performance", "--device", "cuda",
-                              "--golden", str(g), "--warmup", str(args.warmup),
-                              "--iterations", str(args.iterations),
-                              "--execution-mode", "cuda_graph", "--graph-fallback", "eager",
-                              "--output", str(perf_dir / f"{name}.json")],
-                    pytorch, args.timeout)
-        # validate exit 2 = below accept grade (still a valid graded result).
-        if rc_v in (0, 2) and rc_p == 0:
-            ok += 1
-        print(f"  {name}: validate={rc_v} perf={rc_p}", flush=True)
+    if args.engine == "single":
+        ok = _run_single(args, golden_paths, ops, pytorch, scope, started, missing)
+    else:
+        ok = _run_batch(args, golden_paths, ops, pytorch, scope, started, missing)
 
-    duration = time.time() - started
-    token = os.environ.get("AIBENCH_WORKLOAD_FINGERPRINT", "")
-    (args.output_dir / "aibench_run_token.txt").write_text(
-        f"{token} {started:.6f} {duration:.6f} {ok}/{len(ops)}\n", encoding="utf-8"
-    )
-    print(f"ai4s single-op run: {ok}/{len(golden_paths)} evaluated operators produced results "
+    _write_sidecars(args.output_dir, started, ok, len(ops), missing, args.dtype, scope)
+    print(f"ai4s {args.engine} run: {ok} operators produced perf results "
           f"({len(missing)} skipped for missing canonical golden, {len(ops)} selected)", flush=True)
     return 0 if ok > 0 else 1
 

@@ -89,8 +89,64 @@ def _worst_pass_fraction(accuracy: dict, grade: str) -> Optional[float]:
     return min(values) if values else None
 
 
-def _collect(input_dir: Path, order: List[str], accept: str):
-    """Read the single-operator layout: <input>/accuracy/<Op>.json + perf/<Op>.json."""
+def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
+                    order: List[str], accept: str) -> Optional[dict]:
+    """Build one Contract 2.0 case from a per-op accuracy+perf JSON pair.
+
+    Layout-independent: the tool emits the same per-op JSON fields in single-op
+    and batch modes, so this parser is shared by both discovery paths.
+    """
+    if not accuracy or accuracy.get("status") != "success":
+        return None
+    op = accuracy.get("op") or accuracy.get("operator")
+    dtype = DTYPE_NORMALIZE.get(accuracy.get("dtype"), accuracy.get("dtype"))
+    framework = accuracy.get("framework", "pytorch")
+    scope = "forward_backward" if accuracy.get("with_backward") else "forward"
+    if not op or dtype not in ("fp32", "fp16", "bf16"):
+        return None
+    if not perf or perf.get("status") != "success":
+        return None
+    pm = perf.get("metrics", {})
+    kernel = _finite(pm.get("kernel_time_us"))
+    if kernel is None or kernel <= 0:
+        return None
+    am = accuracy.get("metrics", {})
+    grade = accuracy.get("accuracy_grade")
+    metrics = {"kernel_time_us": kernel}
+    for key in ("mean_time_us", "p95_time_us", "wall_time_us", "peak_memory_mib"):
+        val = _finite(pm.get(key))
+        if val is not None:
+            metrics[key] = val
+    for key in ("max_atol", "mean_atol", "max_rtol", "mean_rtol", "cosine_similarity"):
+        val = _finite(am.get(key))
+        if val is not None:
+            metrics[key] = val
+    pfb = _worst_pass_fraction(accuracy, accept)
+    if pfb is not None:
+        metrics["pass_fraction_b"] = pfb
+    gs = _grade_score(grade, order)
+    if gs is not None:
+        metrics["grade_score"] = gs
+    grad = accuracy.get("gradient_evaluation") or {}
+    metadata = {
+        "accuracy_grade": grade,
+        "forward_grade": accuracy.get("forward_grade"),
+        "gradient_grade": grad.get("accuracy_grade"),
+        "policy_version": accuracy.get("policy_version"),
+        "accept_grade": accept,
+        "timing_scope": perf.get("timing_scope"),
+        "execution_mode": perf.get("execution_mode"),
+        "case_id": accuracy.get("case_id"),
+    }
+    return {
+        "dimensions": {"op": op, "dtype": dtype, "scope": scope, "framework": framework},
+        "metrics": metrics,
+        "metadata": metadata,
+    }
+
+
+def _collect_single(input_dir: Path, order: List[str], accept: str):
+    """Single-operator flat layout: <input>/accuracy/<Op>.json + perf/<Op>.json."""
     cases = []
     sources = set()
     acc_root = input_dir / "accuracy"
@@ -98,57 +154,44 @@ def _collect(input_dir: Path, order: List[str], accept: str):
     if not acc_root.is_dir():
         return cases, sources
     for acc_path in sorted(acc_root.glob("*.json")):
-        accuracy = _load_json(acc_path)
-        if not accuracy or accuracy.get("status") != "success":
-            continue
-        op = accuracy.get("op") or accuracy.get("operator") or acc_path.stem
-        dtype = DTYPE_NORMALIZE.get(accuracy.get("dtype"), accuracy.get("dtype"))
-        framework = accuracy.get("framework", "pytorch")
-        scope = "forward_backward" if accuracy.get("with_backward") else "forward"
-        if not op or dtype not in ("fp32", "fp16", "bf16"):
-            continue
-        perf = _load_json(perf_root / acc_path.name)
-        if not perf or perf.get("status") != "success":
-            continue
-        pm = perf.get("metrics", {})
-        kernel = _finite(pm.get("kernel_time_us"))
-        if kernel is None or kernel <= 0:
-            continue
-        am = accuracy.get("metrics", {})
-        grade = accuracy.get("accuracy_grade")
-        metrics = {"kernel_time_us": kernel}
-        for key in ("mean_time_us", "p95_time_us", "wall_time_us", "peak_memory_mib"):
-            val = _finite(pm.get(key))
-            if val is not None:
-                metrics[key] = val
-        for key in ("max_atol", "mean_atol", "max_rtol", "mean_rtol", "cosine_similarity"):
-            val = _finite(am.get(key))
-            if val is not None:
-                metrics[key] = val
-        pfb = _worst_pass_fraction(accuracy, accept)
-        if pfb is not None:
-            metrics["pass_fraction_b"] = pfb
-        gs = _grade_score(grade, order)
-        if gs is not None:
-            metrics["grade_score"] = gs
-        grad = accuracy.get("gradient_evaluation") or {}
-        metadata = {
-            "accuracy_grade": grade,
-            "forward_grade": accuracy.get("forward_grade"),
-            "gradient_grade": grad.get("accuracy_grade"),
-            "policy_version": accuracy.get("policy_version"),
-            "accept_grade": accept,
-            "timing_scope": perf.get("timing_scope"),
-            "execution_mode": perf.get("execution_mode"),
-            "case_id": accuracy.get("case_id"),
-        }
-        cases.append({
-            "dimensions": {"op": op, "dtype": dtype, "scope": scope, "framework": framework},
-            "metrics": metrics,
-            "metadata": metadata,
-        })
-        sources.add(acc_path.name)
+        case = _case_from_json(_load_json(acc_path), _load_json(perf_root / acc_path.name),
+                               order, accept)
+        if case:
+            cases.append(case)
+            sources.add(acc_path.name)
     return cases, sorted(sources)
+
+
+def _collect_batch(input_dir: Path, order: List[str], accept: str):
+    """Batch nested layout (single- or multi-GPU), auto-spanning gpu_N / runs levels.
+
+    accuracy: <...>/accuracy/cuda/<dtype>/<Op>.json
+    perf:     <...>/perf/cuda/<dtype>/<exec-mode>/<Op>.json  (current tool adds an
+              execution-mode layer; legacy runs without it are also handled).
+    Each op lives in exactly one gpu_N shard; dedupe by (op,dtype,scope,framework)
+    keeps the last in sorted order for same-dtype reruns.
+    """
+    by_key = {}
+    sources = set()
+    for acc_path in sorted(input_dir.glob("**/accuracy/cuda/*/*.json")):
+        perf_base = Path(str(acc_path.parent).replace("/accuracy/", "/perf/"))
+        perf_candidates = sorted(perf_base.glob(f"*/{acc_path.name}"))
+        if not perf_candidates and (perf_base / acc_path.name).is_file():
+            perf_candidates = [perf_base / acc_path.name]
+        perf = _load_json(perf_candidates[-1]) if perf_candidates else None
+        case = _case_from_json(_load_json(acc_path), perf, order, accept)
+        if case:
+            d = case["dimensions"]
+            by_key[(d["op"], d["dtype"], d["scope"], d["framework"])] = case
+            sources.add(acc_path.name)
+    return list(by_key.values()), sorted(sources)
+
+
+def _collect(input_dir: Path, order: List[str], accept: str):
+    """Auto-detect layout: flat accuracy/ dir -> single-op; otherwise batch nested."""
+    if (input_dir / "accuracy").is_dir():
+        return _collect_single(input_dir, order, accept)
+    return _collect_batch(input_dir, order, accept)
 
 
 def _percentile(values: List[float], pct: float) -> float:
