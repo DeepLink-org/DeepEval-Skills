@@ -2,8 +2,8 @@ schema_version: "1.0"
 
 benchmark:
   spec_id: operator.ai4s_fusion
-  spec_version: "1.0.0"
-  case_schema_version: "1"
+  spec_version: "1.1.0"
+  case_schema_version: "2"
   display_name: AI4S Fusion Operators
 
 case:
@@ -21,6 +21,18 @@ case:
     - name: framework
       type: string
       enum: [pytorch, triton, tilelang, native]
+    # Extra compilation layer on top of the framework itself. "none" means no
+    # additional layer: triton/tilelang/native are already compiled by their own
+    # toolchain, which the framework dimension records.
+    - name: compile
+      type: string
+      enum: [none, inductor, inductor_autotune]
+    # CUDA Graph replay timing. A CUDA-level mechanism, so it applies to every
+    # framework; kept separate from compile because torch.compile
+    # mode="reduce-overhead" enables graphs on top of inductor.
+    - name: graph
+      type: string
+      enum: [off, on]
   metrics:
     - name: kernel_time_us
       unit: us

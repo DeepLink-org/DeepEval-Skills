@@ -139,6 +139,8 @@ python3 /workspace/scripts/collect_cases.py \
   --duration-seconds "$BENCHMARK_DURATION"
 ```
 
+**可比性维度**：case 身份含 `framework`（实现路径 pytorch/triton/tilelang/native）、`compile`（framework 之上的额外编译层，none/inductor/inductor_autotune）、`graph`（CUDA Graph 重放计时 off/on）三个正交口径维度。`graph` 是 CUDA 层机制，四种 framework 都适用；`compile=none` 读作「framework 自身之外无额外编译层」，故 triton/tilelang/native 恒为 none（其编译已由 framework 表达）。collector 由 perf 的 `execution_mode` 映射：`cuda_graph→(none,on)`、`eager→(none,off)`；旧 JSON 无该字段时按 `timing_scope` 是否含 `.graph_replay` 回落。**graph 与 eager 因维度不同而是不同 case_key，不会被 leaderboard 当作同口径互比。**
+
 必须直接调用该 collector；禁止临时生成的脚本自行解析工具 JSON、统计分位数、拼接 case_key 或自定义 result 字段，也不要另加 Contract 自检（collector 与后端已校验）。collector 自动识别布局：`<input>/accuracy/` 存在→single 扁平；否则 batch nested（递归 `**/accuracy/cuda/<dtype>/*.json`，perf 经 exec-mode 层 join，跨 gpu_N 分片按 `(op,dtype,scope,framework)` 去重）。case 维度/指标/summary、`AIBENCH_*` 身份注入、原子写（`.tmp`→`os.replace`）与单行 `result.json:` 输出全部由 collector 定死；schema 以 `benchmark_specs/ai4s_fusion.yaml` 为准，本文件不复述。**布局只影响 collector 的文件发现，Contract 2.0 输出与后端入库逐字段一致、不受影响。** 任一步失败由 `set -e` 立即退出，禁止调用 collector。
 
 ## 5. 故障排查

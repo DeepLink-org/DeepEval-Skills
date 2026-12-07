@@ -19,6 +19,15 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 DTYPE_NORMALIZE = {"float32": "fp32", "float16": "fp16", "bfloat16": "bf16", "float64": "fp64"}
+# Timing execution mode -> orthogonal (compile, graph) case dimensions.
+# execution_mode is a timing-semantics difference, so it must be part of case
+# identity: a graph-replayed measurement is not comparable to a direct-launch one.
+EXECUTION_DIMS = {
+    "cuda_graph": ("none", "on"),
+    "eager": ("none", "off"),
+    "compile": ("inductor", "off"),
+    "compile_cudagraph": ("inductor", "on"),
+}
 DEFAULT_GRADE_ORDER = ["S", "A", "B", "C", "F"]
 DEFAULT_ACCEPT = "B"
 
@@ -138,8 +147,14 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
         "execution_mode": perf.get("execution_mode"),
         "case_id": accuracy.get("case_id"),
     }
+    # Older tool JSONs omit execution_mode; fall back to the timing_scope suffix.
+    mode = perf.get("execution_mode")
+    if mode is None:
+        mode = "cuda_graph" if ".graph_replay" in (perf.get("timing_scope") or "") else "eager"
+    compile_dim, graph_dim = EXECUTION_DIMS.get(mode, ("none", "off"))
     return {
-        "dimensions": {"op": op, "dtype": dtype, "scope": scope, "framework": framework},
+        "dimensions": {"op": op, "dtype": dtype, "scope": scope, "framework": framework,
+                       "compile": compile_dim, "graph": graph_dim},
         "metrics": metrics,
         "metadata": metadata,
     }
@@ -182,7 +197,8 @@ def _collect_batch(input_dir: Path, order: List[str], accept: str):
         case = _case_from_json(_load_json(acc_path), perf, order, accept)
         if case:
             d = case["dimensions"]
-            by_key[(d["op"], d["dtype"], d["scope"], d["framework"])] = case
+            by_key[(d["op"], d["dtype"], d["scope"], d["framework"],
+                    d["compile"], d["graph"])] = case
             sources.add(acc_path.name)
     return list(by_key.values()), sorted(sources)
 
