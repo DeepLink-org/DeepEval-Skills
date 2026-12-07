@@ -32,7 +32,7 @@ case:
     # mode="reduce-overhead" enables graphs on top of inductor.
     - name: graph
       type: string
-      enum: [off, on]
+      enum: ["off", "on"]
   metrics:
     - name: kernel_time_us
       unit: us
