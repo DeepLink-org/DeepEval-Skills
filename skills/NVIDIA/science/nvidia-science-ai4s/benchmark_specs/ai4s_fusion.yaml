@@ -1,0 +1,110 @@
+schema_version: "1.0"
+
+benchmark:
+  spec_id: operator.ai4s_fusion
+  spec_version: "1.0.0"
+  case_schema_version: "1"
+  display_name: AI4S Fusion Operators
+
+case:
+  dimensions:
+    - name: op
+      type: string
+      min_length: 1
+      max_length: 128
+    - name: dtype
+      type: string
+      enum: [fp32, fp16, bf16]
+    - name: scope
+      type: string
+      enum: [forward, forward_backward]
+    - name: framework
+      type: string
+      enum: [pytorch, triton, tilelang, native]
+  metrics:
+    - name: kernel_time_us
+      unit: us
+      direction: lower_is_better
+      required: true
+    - name: mean_time_us
+      unit: us
+      direction: lower_is_better
+      required: false
+    - name: p95_time_us
+      unit: us
+      direction: lower_is_better
+      required: false
+    - name: wall_time_us
+      unit: us
+      direction: lower_is_better
+      required: false
+    - name: peak_memory_mib
+      unit: MiB
+      direction: lower_is_better
+      required: false
+    - name: max_atol
+      unit: absolute
+      direction: lower_is_better
+      required: false
+    - name: mean_atol
+      unit: absolute
+      direction: lower_is_better
+      required: false
+    - name: max_rtol
+      unit: relative
+      direction: lower_is_better
+      required: false
+    - name: mean_rtol
+      unit: relative
+      direction: lower_is_better
+      required: false
+    - name: cosine_similarity
+      unit: ratio
+      direction: higher_is_better
+      required: false
+    - name: pass_fraction_b
+      unit: ratio
+      direction: higher_is_better
+      required: false
+    - name: grade_score
+      unit: grade
+      direction: higher_is_better
+      required: false
+
+summary_metrics:
+  - name: ai4s_total_cases
+    unit: count
+    direction: neutral
+    required: true
+  - name: ai4s_success_cases
+    unit: count
+    direction: neutral
+    required: true
+  - name: ai4s_failed_cases
+    unit: count
+    direction: neutral
+    required: true
+  - name: ai4s_kernel_avg_us
+    unit: us
+    direction: lower_is_better
+    required: true
+  - name: ai4s_kernel_p50_us
+    unit: us
+    direction: lower_is_better
+    required: true
+  - name: ai4s_kernel_p95_us
+    unit: us
+    direction: lower_is_better
+    required: true
+  - name: ai4s_kernel_min_us
+    unit: us
+    direction: lower_is_better
+    required: true
+  - name: ai4s_kernel_max_us
+    unit: us
+    direction: lower_is_better
+    required: true
+  - name: ai4s_accuracy_pass_rate
+    unit: ratio
+    direction: higher_is_better
+    required: true

@@ -163,6 +163,8 @@ docker run -dit \
   --gpus all \
   --shm-size=16G \
   --ipc=host \
+  -e LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib64:/usr/local/nvidia/lib \
+  -e PATH=/usr/local/cuda/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin \
   -w /workspace \
   -v $OPERATOR_PROJECT_ROOT:/workspace/operators:rw \
   -v $OPERATOR_RESULTS_DIR:/workspace/results:rw \
