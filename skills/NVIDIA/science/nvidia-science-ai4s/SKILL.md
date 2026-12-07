@@ -92,17 +92,7 @@ docker run -dit \
 
 精度参考（golden）是预先在参考 CPU（H200 host x86）上一次性构建的对齐基准（输入/权重量化到被测 dtype → CPU FP64 计算 → 输出窄化回被测 dtype），存放于 `accuracy_baseline` 资源。评测时**只复用、绝不在被测机上自行生成**，保证所有芯片（含国产）对齐同一参考。
 
-**第一步：运行工具**（确定性 runner，先清理输出目录保证新鲜度）：
-
-```bash
-python3 /workspace/scripts/run_ai4s.py \
-  --tool-root /workspace/ai4s \
-  --dtype fp32 \
-  --with-backward \
-  --accept-grade B \
-  --golden-baseline /workspace/accuracy_baseline \
-  --output-dir /workspace/results/ai4s
-```
+runner（`run_ai4s.py`）先清理输出目录保证新鲜度再跑工具，collector（`collect_cases.py`）采集为 Contract 2.0。**可执行脚本只在 §4 给出一份，本节只说明口径，不重复命令。**
 
 **引擎与卡数自动选择**（`--engine batch` 默认）：runner 读 `CUDA_VISIBLE_DEVICES`（调度器按 card_count 注入）决定方式——
 - **单卡**（1 个可见 GPU）：`benchmark_batch.py` 先 `--mode validate` 再 `--mode performance`，`--golden-dir <baseline>/<dtype>/<scope>` 复用 canonical golden，perf 加 `--skip-accuracy-gate`。
@@ -121,8 +111,6 @@ python3 /workspace/scripts/run_ai4s.py \
 
 **性能默认 CUDA Graph**：`--execution-mode cuda_graph --graph-fallback eager`——前向（含 backward）捕获为 CUDA Graph 重放计时，消除逐 kernel launch 开销；动态 shape/不可捕获算子回退 eager（不报错）。精度（validate）与计时模式无关。batch 退出码非 0 不代表失败（below-grade 也 exit 1），runner 按 perf 文件判定成功数。runner 写 `aibench_run_token.txt` 新鲜度标记。
 
-**第二步：采集结果**——强制使用确定性 collector，禁止自行解析 JSON 拼装 result。完整脚本模板见 §4。
-
 ## 4. 指标采集（Result Contract 2.0）
 
 请严格使用下列脚本模板进行指标采集（确定性 runner + collector）：
@@ -132,8 +120,7 @@ python3 /workspace/scripts/run_ai4s.py \
 set -euo pipefail
 BENCHMARK_STARTED_AT=$(date +%s)
 
-# 第一步：runner（默认 batch，按可见 GPU 数自动单卡 batch / 多卡分片；只复用 canonical golden）。
-# 算子选择经 AI4S_OPERATORS 环境变量（见 §3），不改本模板结构。
+# 跑工具：batch 引擎按可见 GPU 数自动选单卡 batch / 多卡分片，只复用 canonical golden（口径见 §3）
 python3 /workspace/scripts/run_ai4s.py \
   --tool-root /workspace/ai4s \
   --dtype fp32 --with-backward --accept-grade B \
@@ -144,7 +131,7 @@ BENCHMARK_FINISHED_AT=$(date +%s)
 BENCHMARK_DURATION=$((BENCHMARK_FINISHED_AT - BENCHMARK_STARTED_AT))
 if [ "$BENCHMARK_DURATION" -le 0 ]; then BENCHMARK_DURATION=1; fi
 
-# 第二步：确定性 collector → Result Contract 2.0（自动识别 single 扁平 / batch nested 布局）
+# 采集：确定性 collector → Result Contract 2.0（自动识别 single 扁平 / batch nested 布局）
 python3 /workspace/scripts/collect_cases.py \
   --input-dir /workspace/results/ai4s \
   --policy /workspace/ai4s/accuracy_policy.json \
