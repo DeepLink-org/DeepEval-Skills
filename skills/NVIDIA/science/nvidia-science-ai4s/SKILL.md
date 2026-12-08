@@ -109,6 +109,8 @@ runner（`run_ai4s.py`）先清理输出目录保证新鲜度再跑工具，coll
 - perf 比 accuracy 多一层 `<exec-mode>`（`cuda_graph`/`eager`）；回退结果仍在请求的 `cuda_graph/` 目录、JSON 内 `execution_mode=eager`。
 - single 引擎为扁平 `<out>/accuracy/<Op>.json` + `<out>/perf/<Op>.json`。
 
+**精度重复采样取中位**：validate 默认 `--accuracy-repeat 5`，同一算子重复评测 N 次，取**中位迭代**（按档位排序的第 50 百分位那次的完整结果）作为结论，并记录 `grade_distribution` / `grade_stable`。取中位而非众数，避免相对多数陷阱（某档仅 40% 支持却胜出）；取真实迭代而非逐分量中位，避免拼出从未观测到的组合。融合算子输出张量多、规模差异大，单次采样在阈值边界易翻档，重复取中位可消除这类抖动。性能采样（warmup 20 + iterations 100）本就取中位，精度至此对齐同一统计口径。
+
 **性能默认 CUDA Graph**：`--execution-mode cuda_graph --graph-fallback eager`——前向（含 backward）捕获为 CUDA Graph 重放计时，消除逐 kernel launch 开销；动态 shape/不可捕获算子回退 eager（不报错）。精度（validate）与计时模式无关。batch 退出码非 0 不代表失败（below-grade 也 exit 1），runner 按 perf 文件判定成功数。runner 写 `aibench_run_token.txt` 新鲜度标记。
 
 ## 4. 指标采集（Result Contract 2.0）

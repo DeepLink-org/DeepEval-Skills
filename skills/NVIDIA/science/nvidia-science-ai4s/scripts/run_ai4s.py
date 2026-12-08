@@ -128,7 +128,8 @@ def _run_single(args, golden_paths, ops, pytorch, scope, started, missing):
         common = [sys.executable, str(runner), "--file", str(op),
                   "--dtype", args.dtype, "--accept-grade", args.accept_grade] + bw
         rc_v = _run(common + ["--mode", "validate", "--device", "cuda",
-                              "--golden", str(g), "--output", str(acc_dir / f"{name}.json")],
+                              "--golden", str(g), "--accuracy-repeat", str(args.accuracy_repeat),
+                              "--output", str(acc_dir / f"{name}.json")],
                     pytorch, args.timeout)
         rc_p = _run(common + ["--mode", "performance", "--device", "cuda",
                               "--golden", str(g), "--warmup", str(args.warmup),
@@ -168,7 +169,8 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                "SKIP_GOLDEN": "1", "GOLDEN_DIR": str(golden_dir),
                "SKIP_ACCURACY_GATE": "1",
                "WITH_BACKWARD": "1" if args.with_backward else "0",
-               "EXECUTION_MODE": "cuda_graph", "GRAPH_FALLBACK": "eager"}
+               "EXECUTION_MODE": "cuda_graph", "GRAPH_FALLBACK": "eager",
+               "ACCURACY_REPEAT": str(args.accuracy_repeat)}
         cmd = ["bash", str(sh), str(op_dir), str(out), args.dtype,
                args.accept_grade, ",".join(devs)]
         print(f"[batch] multi-GPU sharding across {len(devs)} GPUs ({','.join(devs)}) "
@@ -188,7 +190,8 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                   "--accept-grade", args.accept_grade,
                   "--golden-dir", str(golden_dir), "--output-dir", str(out)] + bw
         print(f"[batch] single-GPU batch for {len(selected)} operators", flush=True)
-        rc_v = _run(common + ["--mode", "validate"], pytorch, args.timeout)
+        rc_v = _run(common + ["--mode", "validate", "--accuracy-repeat", str(args.accuracy_repeat)],
+                    pytorch, args.timeout)
         rc_p = _run(common + ["--mode", "performance", "--skip-accuracy-gate",
                               "--warmup", str(args.warmup), "--iterations", str(args.iterations),
                               "--execution-mode", "cuda_graph", "--graph-fallback", "eager"],
@@ -217,6 +220,8 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--with-backward", action="store_true")
     parser.add_argument("--accept-grade", default="B")
+    parser.add_argument("--accuracy-repeat", type=int, default=5,
+                        help="graded validation repeats; tool reports the median iteration + distribution")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--timeout", type=float, default=1800)

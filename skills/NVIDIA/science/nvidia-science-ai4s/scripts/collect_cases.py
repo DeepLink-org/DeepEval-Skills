@@ -146,6 +146,9 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
         "timing_scope": perf.get("timing_scope"),
         "execution_mode": perf.get("execution_mode"),
         "case_id": accuracy.get("case_id"),
+        "accuracy_repeat": accuracy.get("accuracy_repeat"),
+        "grade_distribution": accuracy.get("grade_distribution"),
+        "grade_stable": accuracy.get("grade_stable"),
     }
     # Older tool JSONs omit execution_mode; fall back to the timing_scope suffix.
     mode = perf.get("execution_mode")
