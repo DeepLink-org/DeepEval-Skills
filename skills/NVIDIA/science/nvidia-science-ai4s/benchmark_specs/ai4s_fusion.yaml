@@ -2,8 +2,8 @@ schema_version: "1.0"
 
 benchmark:
   spec_id: operator.ai4s_fusion
-  spec_version: "1.1.0"
-  case_schema_version: "2"
+  spec_version: "1.2.0"
+  case_schema_version: "3"
   display_name: AI4S Fusion Operators
 
 case:
@@ -82,6 +82,25 @@ case:
       unit: grade
       direction: higher_is_better
       required: false
+    # Stability of repeated graded validation. grade_agreement is the share of
+    # repeats landing on the reported (median) grade; 1.0 means all repeats agreed.
+    # Low values flag operators sitting on a tolerance boundary.
+    - name: grade_agreement
+      unit: ratio
+      direction: higher_is_better
+      required: false
+    - name: forward_grade_agreement
+      unit: ratio
+      direction: higher_is_better
+      required: false
+    - name: gradient_grade_agreement
+      unit: ratio
+      direction: higher_is_better
+      required: false
+    - name: accuracy_repeat
+      unit: count
+      direction: neutral
+      required: false
 
 summary_metrics:
   - name: ai4s_total_cases
@@ -117,6 +136,10 @@ summary_metrics:
     direction: lower_is_better
     required: true
   - name: ai4s_accuracy_pass_rate
+    unit: ratio
+    direction: higher_is_better
+    required: true
+  - name: ai4s_grade_stable_rate
     unit: ratio
     direction: higher_is_better
     required: true

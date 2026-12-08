@@ -98,6 +98,13 @@ def _worst_pass_fraction(accuracy: dict, grade: str) -> Optional[float]:
     return min(values) if values else None
 
 
+def _agreement(dist, grade, repeat):
+    """Share of repeats landing on the reported grade; None when not repeated."""
+    if not isinstance(dist, dict) or not repeat or repeat <= 1 or grade is None:
+        return None
+    return _finite(dist.get(grade, 0) / repeat)
+
+
 def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
                     order: List[str], accept: str) -> Optional[dict]:
     """Build one Contract 2.0 case from a per-op accuracy+perf JSON pair.
@@ -136,6 +143,20 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
     gs = _grade_score(grade, order)
     if gs is not None:
         metrics["grade_score"] = gs
+    repeat = accuracy.get("accuracy_repeat")
+    if repeat and repeat > 1:
+        metrics["accuracy_repeat"] = float(repeat)
+        grad_all = accuracy.get("gradient_evaluation") or {}
+        for key, dist, g in (
+            ("grade_agreement", accuracy.get("grade_distribution"), grade),
+            ("forward_grade_agreement", accuracy.get("forward_grade_distribution"),
+             accuracy.get("forward_grade")),
+            ("gradient_grade_agreement", accuracy.get("gradient_grade_distribution"),
+             grad_all.get("accuracy_grade")),
+        ):
+            val = _agreement(dist, g, repeat)
+            if val is not None:
+                metrics[key] = val
     grad = accuracy.get("gradient_evaluation") or {}
     metadata = {
         "accuracy_grade": grade,
@@ -148,6 +169,8 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
         "case_id": accuracy.get("case_id"),
         "accuracy_repeat": accuracy.get("accuracy_repeat"),
         "grade_distribution": accuracy.get("grade_distribution"),
+        "forward_grade_distribution": accuracy.get("forward_grade_distribution"),
+        "gradient_grade_distribution": accuracy.get("gradient_grade_distribution"),
         "grade_stable": accuracy.get("grade_stable"),
     }
     # Older tool JSONs omit execution_mode; fall back to the timing_scope suffix.
@@ -242,6 +265,9 @@ def build_result(input_dir: Path, duration_seconds: float, policy_path: Optional
         "ai4s_kernel_min_us": min(kernels),
         "ai4s_kernel_max_us": max(kernels),
         "ai4s_accuracy_pass_rate": passed / total,
+        "ai4s_grade_stable_rate": (
+            sum(1 for c in cases if c["metadata"].get("grade_stable") is True) / total
+        ),
     }
     return {
         "schema_version": "2.0",
