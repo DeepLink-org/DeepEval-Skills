@@ -2,8 +2,8 @@ schema_version: "1.0"
 
 benchmark:
   spec_id: operator.ai4s_fusion
-  spec_version: "1.2.0"
-  case_schema_version: "3"
+  spec_version: "1.3.0"
+  case_schema_version: "4"
   display_name: AI4S Fusion Operators
 
 case:
@@ -98,6 +98,17 @@ case:
       direction: higher_is_better
       required: false
     - name: accuracy_repeat
+      unit: count
+      direction: neutral
+      required: false
+    # Timing stability, symmetric to the grading agreement above: cv_pct is the
+    # coefficient of variation across the timed iterations, iterations the sample
+    # count behind the reported median.
+    - name: cv_pct
+      unit: percent
+      direction: lower_is_better
+      required: false
+    - name: iterations
       unit: count
       direction: neutral
       required: false

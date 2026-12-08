@@ -129,7 +129,10 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
     am = accuracy.get("metrics", {})
     grade = accuracy.get("accuracy_grade")
     metrics = {"kernel_time_us": kernel}
-    for key in ("mean_time_us", "p95_time_us", "wall_time_us", "peak_memory_mib"):
+    iters = perf.get("iterations")
+    if isinstance(iters, (int, float)) and iters > 0:
+        metrics["iterations"] = float(iters)
+    for key in ("mean_time_us", "p95_time_us", "wall_time_us", "peak_memory_mib", "cv_pct"):
         val = _finite(pm.get(key))
         if val is not None:
             metrics[key] = val
@@ -166,6 +169,11 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
         "accept_grade": accept,
         "timing_scope": perf.get("timing_scope"),
         "execution_mode": perf.get("execution_mode"),
+        "timing_method": perf.get("timing_method"),
+        "warmup": perf.get("warmup"),
+        "graph_fallback": perf.get("graph_fallback"),
+        "requested_execution_mode": perf.get("requested_execution_mode"),
+        "fallback_reason": perf.get("fallback_reason"),
         "case_id": accuracy.get("case_id"),
         "accuracy_repeat": accuracy.get("accuracy_repeat"),
         "grade_distribution": accuracy.get("grade_distribution"),
