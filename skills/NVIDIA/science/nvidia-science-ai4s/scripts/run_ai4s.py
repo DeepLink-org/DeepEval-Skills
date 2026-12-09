@@ -134,7 +134,7 @@ def _run_single(args, golden_paths, ops, pytorch, scope, started, missing):
         rc_p = _run(common + ["--mode", "performance", "--device", "cuda",
                               "--golden", str(g), "--warmup", str(args.warmup),
                               "--iterations", str(args.iterations),
-                              "--execution-mode", "cuda_graph", "--graph-fallback", "eager",
+                              "--execution-mode", "eager",
                               "--output", str(perf_dir / f"{name}.json")],
                     pytorch, args.timeout)
         if rc_v in (0, 2) and rc_p == 0:
@@ -169,8 +169,10 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                "SKIP_GOLDEN": "1", "GOLDEN_DIR": str(golden_dir),
                "SKIP_ACCURACY_GATE": "1",
                "WITH_BACKWARD": "1" if args.with_backward else "0",
-               "EXECUTION_MODE": "cuda_graph", "GRAPH_FALLBACK": "eager",
-               "ACCURACY_REPEAT": str(args.accuracy_repeat)}
+               "EXECUTION_MODE": args.execution_mode, "GRAPH_FALLBACK": "error",
+               "ACCURACY_REPEAT": str(args.accuracy_repeat),
+               "ACCURACY_PROBE": str(args.accuracy_probe),
+               "WARMUP": str(args.warmup)}
         cmd = ["bash", str(sh), str(op_dir), str(out), args.dtype,
                args.accept_grade, ",".join(devs)]
         print(f"[batch] multi-GPU sharding across {len(devs)} GPUs ({','.join(devs)}) "
@@ -178,6 +180,11 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
         rc = _run(cmd, pytorch, args.timeout, env=env)
         print(f"[batch] run_multi_gpu_batch.sh exit={rc} "
               f"(below-grade also exits 1; judge by perf files)", flush=True)
+        if rc == 2:
+            # Argument validation failed: nothing ran, and stale files from a prior
+            # run would otherwise be collected as if they were this run's results.
+            raise SystemExit(f"multi-GPU script rejected the arguments (exit 2); "
+                             f"execution_mode={args.execution_mode}")
     else:
         # Single-GPU batch: validate then performance, reuse-only.
         batch = pytorch / "benchmark_batch.py"
@@ -190,13 +197,13 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                   "--accept-grade", args.accept_grade,
                   "--golden-dir", str(golden_dir), "--output-dir", str(out)] + bw
         print(f"[batch] single-GPU batch for {len(selected)} operators", flush=True)
-        rc_v = _run(common + ["--mode", "validate", "--accuracy-repeat", str(args.accuracy_repeat)],
-                    pytorch, args.timeout)
-        rc_p = _run(common + ["--mode", "performance", "--skip-accuracy-gate",
-                              "--warmup", str(args.warmup), "--iterations", str(args.iterations),
-                              "--execution-mode", "cuda_graph", "--graph-fallback", "eager"],
-                    pytorch, args.timeout)
-        print(f"[batch] validate exit={rc_v} performance exit={rc_p} "
+        # Single pass: the graded run also times each execution, and batch splits
+        # that timing into the perf JSON. No separate performance pass.
+        rc_v = _run(common + ["--mode", "validate", "--accuracy-repeat", str(args.accuracy_repeat),
+                              "--accuracy-probe", str(args.accuracy_probe),
+                              "--warmup", str(args.warmup),
+                              "--execution-mode", args.execution_mode], pytorch, args.timeout)
+        print(f"[batch] single-pass exit={rc_v} "
               f"(below-grade also exits 1; judge by perf files)", flush=True)
 
     # Count produced perf JSONs (batch exit code is not a reliable success signal).
@@ -220,21 +227,29 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--with-backward", action="store_true")
     parser.add_argument("--accept-grade", default="B")
-    parser.add_argument("--accuracy-repeat", type=int, default=5,
-                        help="graded validation repeats; tool reports the median iteration + distribution")
+    parser.add_argument("--accuracy-probe", type=int, default=10,
+                        help="compare this many repeats first; stop comparing once all agree")
+    parser.add_argument("--accuracy-repeat", type=int, default=None,
+                        help="graded validation repeats; defaults to --iterations so accuracy and "
+                             "timing use the same sample count and the same median statistic")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--timeout", type=float, default=7200)
     parser.add_argument("--golden-baseline", type=Path, required=True,
                         help="canonical CPU golden baseline <baseline>/<dtype>/<scope>/<Op>; "
                              "reuse-only (never self-generate) so all chips share one aligned reference")
     parser.add_argument("--operators", default=None,
                         help="comma-separated operator names (file stems) to run; "
                              "default: env AI4S_OPERATORS, or 'all' for the full set")
+    parser.add_argument("--execution-mode", default=os.environ.get("AI4S_EXECUTION_MODE", "eager"),
+                        choices=("eager", "cuda_graph", "compile", "compile_cudagraph"),
+                        help="execution path; each is measured separately, no fallback")
     parser.add_argument("--engine", choices=("batch", "single"), default="batch",
                         help="batch (default): benchmark_batch.py, multi-GPU sharding when >1 "
                              "visible GPU; single: benchmark_operator.py per op (flat layout)")
     args = parser.parse_args()
+    if args.accuracy_repeat is None:
+        args.accuracy_repeat = args.iterations
 
     pytorch = args.tool_root / "pytorch"
     if not (pytorch / "benchmark_operator.py").is_file():

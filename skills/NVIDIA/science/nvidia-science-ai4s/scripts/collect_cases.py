@@ -180,6 +180,8 @@ def _case_from_json(accuracy: Optional[dict], perf: Optional[dict],
         "forward_grade_distribution": accuracy.get("forward_grade_distribution"),
         "gradient_grade_distribution": accuracy.get("gradient_grade_distribution"),
         "grade_stable": accuracy.get("grade_stable"),
+        "undetermined": accuracy.get("undetermined"),
+        "undetermined_reason": accuracy.get("undetermined_reason"),
     }
     # Older tool JSONs omit execution_mode; fall back to the timing_scope suffix.
     mode = perf.get("execution_mode")

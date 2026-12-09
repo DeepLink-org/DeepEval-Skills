@@ -25,6 +25,7 @@ metadata:
 | `AI4S_LOGS_DIR` | `/workspace/logs` | 是 | 日志输出目录 |
 | `AI4S_GOLDEN_BASELINE` | `/workspace/accuracy_baseline` | 是 | CPU FP64 canonical golden 基准（`<dtype>/<scope>/<Op>/`）。必填：runner 只复用、预检对齐、绝不在被测机自生成（见 §3）；缺失/未对齐的算子跳过并记 missing_golden.json |
 | `AI4S_OPERATORS` | —（容器 `-e`，非挂载） | 否 | 算子选择：`all`（默认，全量）或逗号分隔算子名（文件名去 `.py`，如 `AFNO3DLayer,GraphTransformerConv`）只跑子集 |
+| `AI4S_EXECUTION_MODE` | —（容器 `-e`，非挂载） | 否 | 执行路径：`eager`（默认）/ `cuda_graph` / `compile` / `compile_cudagraph`。每种单独跑一轮，失败即失败不回退，三者可横向对比 |
 
 **说明**：
 - `AI4S_PROJECT_ROOT` 由外部提供，是 ai4s_operator 工具仓库的 `ai4s_operator/` 目录。
@@ -74,6 +75,7 @@ docker run -dit \
   -e LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib64:/usr/local/nvidia/lib \
   -e PATH=/usr/local/cuda/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin \
   -e AI4S_OPERATORS=$AI4S_OPERATORS \
+  -e AI4S_EXECUTION_MODE=$AI4S_EXECUTION_MODE \
   -w /workspace \
   -v $AI4S_PROJECT_ROOT:/workspace/ai4s:rw \
   -v $AI4S_RESULTS_DIR:/workspace/results:rw \
@@ -106,12 +108,14 @@ runner（`run_ai4s.py`）先清理输出目录保证新鲜度再跑工具，coll
 **输出布局**（batch nested，collector 自动识别）：
 - 单卡：`<out>/<scope>/accuracy/cuda/<dtype>/<Op>.json` + `<out>/<scope>/perf/cuda/<dtype>/<exec-mode>/<Op>.json`。
 - 多卡：每卡多一层 `<out>/gpu_<card>/<scope>/...`。
-- perf 比 accuracy 多一层 `<exec-mode>`（`cuda_graph`/`eager`）；回退结果仍在请求的 `cuda_graph/` 目录、JSON 内 `execution_mode=eager`。
+- perf 比 accuracy 多一层 `<exec-mode>`（`eager`/`cuda_graph`/`compile`/`compile_cudagraph`），与 JSON 内 `execution_mode` 一致；无回退，故目录即实际路径。
 - single 引擎为扁平 `<out>/accuracy/<Op>.json` + `<out>/perf/<Op>.json`。
 
-**精度重复采样取中位**：validate 默认 `--accuracy-repeat 5`，同一算子重复评测 N 次，取**中位迭代**（按档位排序的第 50 百分位那次的完整结果）作为结论，并记录 `grade_distribution` / `grade_stable`。取中位而非众数，避免相对多数陷阱（某档仅 40% 支持却胜出）；取真实迭代而非逐分量中位，避免拼出从未观测到的组合。融合算子输出张量多、规模差异大，单次采样在阈值边界易翻档，重复取中位可消除这类抖动。性能采样（warmup 20 + iterations 100）本就取中位，精度至此对齐同一统计口径。
+**单遍执行，精度与计时同源**：评测只跑一遍——同一批执行既判精度也记时间，不再 validate/performance 各跑一次。`--accuracy-repeat` 默认等于 `--iterations`（100），`--warmup 20` 不计入统计。batch 把该批执行的计时块拆写成 perf JSON，一遍产出 accuracy + perf 两份结果。判级取**中位迭代**（按档位排序第 50 百分位那次的完整真实结果），不用众数（可能以 40% 支持率胜出）也不用取最好（系统性偏乐观且不收敛）。记录 `grade_distribution` / `grade_stable` / `grade_agreement`。
 
-**性能默认 CUDA Graph**：`--execution-mode cuda_graph --graph-fallback eager`——前向（含 backward）捕获为 CUDA Graph 重放计时，消除逐 kernel launch 开销；动态 shape/不可捕获算子回退 eager（不报错）。精度（validate）与计时模式无关。batch 退出码非 0 不代表失败（below-grade 也 exit 1），runner 按 perf 文件判定成功数。runner 写 `aibench_run_token.txt` 新鲜度标记。
+精度与计时来自同一批执行，执行路径由 `AI4S_EXECUTION_MODE` 决定，该路径下的输出就是该路径的精度结论——不存在「精度必须走某条路径」。
+
+**默认 eager，不做自动切换**：默认选 eager 是因为它覆盖面最广，且捕获/编译成功与否因芯片而异，统一 eager 才能让全部算子跨芯片同键可比——不是因为它精度更准。要测 graph 或 compile 路径，显式设 `AI4S_EXECUTION_MODE` 单独跑一轮，其结果由 `graph`/`compile` 维度隔离，不与 eager 混比。**执行失败即记为失败，不做任何静默回退**——否则会把一条路径的结果冒充成另一条。batch 退出码非 0 不代表失败（below-grade 也 exit 1），runner 按产物判定成功数，并写 `aibench_run_token.txt` 新鲜度标记。
 
 ## 4. 指标采集（Result Contract 2.0）
 
@@ -143,6 +147,8 @@ python3 /workspace/scripts/collect_cases.py \
 
 **可比性维度**：case 身份含 `framework`（实现路径 pytorch/triton/tilelang/native）、`compile`（framework 之上的额外编译层，none/inductor/inductor_autotune）、`graph`（CUDA Graph 重放计时 off/on）三个正交口径维度。`graph` 是 CUDA 层机制，四种 framework 都适用；`compile=none` 读作「framework 自身之外无额外编译层」，故 triton/tilelang/native 恒为 none（其编译已由 framework 表达）。collector 由 perf 的 `execution_mode` 映射：`cuda_graph→(none,on)`、`eager→(none,off)`；旧 JSON 无该字段时按 `timing_scope` 是否含 `.graph_replay` 回落。**graph 与 eager 因维度不同而是不同 case_key，不会被 leaderboard 当作同口径互比。**
 
+**执行路径由环境决定，脚本不得覆盖**：`AI4S_EXECUTION_MODE` 由 skill 环境配置注入容器，生成的脚本**禁止** `export AI4S_EXECUTION_MODE=...` 或以任何方式改写它，也不得因某次运行失败就自行改口径重试。口径变更只能由配置发起；脚本若认为参数不合法，应如实失败退出，不得静默降级——否则会把一条执行路径的结果冒充成另一条。
+
 必须直接调用该 collector；禁止临时生成的脚本自行解析工具 JSON、统计分位数、拼接 case_key 或自定义 result 字段，也不要另加 Contract 自检（collector 与后端已校验）。collector 自动识别布局：`<input>/accuracy/` 存在→single 扁平；否则 batch nested（递归 `**/accuracy/cuda/<dtype>/*.json`，perf 经 exec-mode 层 join，跨 gpu_N 分片按 `(op,dtype,scope,framework)` 去重）。case 维度/指标/summary、`AIBENCH_*` 身份注入、原子写（`.tmp`→`os.replace`）与单行 `result.json:` 输出全部由 collector 定死；schema 以 `benchmark_specs/ai4s_fusion.yaml` 为准，本文件不复述。**布局只影响 collector 的文件发现，Contract 2.0 输出与后端入库逐字段一致、不受影响。** 任一步失败由 `set -e` 立即退出，禁止调用 collector。
 
 ## 5. 故障排查
@@ -151,4 +157,4 @@ python3 /workspace/scripts/collect_cases.py \
 - 路径不存在：确认 `AI4S_PROJECT_ROOT` 含 `pytorch/benchmark_batch.py`、`pytorch/benchmark_operator.py` 与 `operators/`。
 - collector 报 no cases：确认 runner 产出 batch nested（`<scope>/accuracy/cuda/<dtype>/<Op>.json` + 对应 perf）或 single 扁平（`accuracy/<Op>.json` + `perf/<Op>.json`），且 accuracy/perf 均 status=success。
 - 某算子被跳过：查 `missing_golden.json`（无对齐 canonical golden）；算子源码改动会使 golden 的 source_sha256 失效，需在参考 CPU 重建该算子 golden。
-- 性能 graph 捕获失败：动态 shape 算子回退 eager（`execution_mode=eager`）；若需强制 graph 报错排查，临时改 `--graph-fallback error`。
+- graph/compile 路径下算子失败：即记为失败并跳过，不回退不降级。该路径的成功算子数少于 eager 属预期（覆盖面差异），不是缺陷。
