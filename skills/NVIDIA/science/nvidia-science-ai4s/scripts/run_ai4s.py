@@ -2,8 +2,8 @@
 """Deterministic runner for the external ai4s_operator tool.
 
 Two engines, both reuse-only on the canonical CPU golden (never self-generate):
-  --engine batch (default): benchmark_batch.py. Single visible GPU -> one batch
-    process (validate then performance). Multiple visible GPUs -> run_multi_gpu_batch.sh
+  --engine batch (default): benchmark_batch.py. Single visible GPU -> two batch
+    processes (validate then accuracy-gated performance). Multiple visible GPUs -> run_multi_gpu_batch.sh
     round-robin sharding, one batch process per GPU. Nested output layout.
   --engine single: benchmark_operator.py per operator, flat accuracy/<Op>.json +
     perf/<Op>.json (debug / single_test layout).
@@ -143,6 +143,19 @@ def _run_single(args, golden_paths, ops, pytorch, scope, started, missing):
     return ok
 
 
+def _batch_outcomes(summary_path: Path, phase: str, return_code: int):
+    if return_code not in (0, 1):
+        raise SystemExit(f"AI4S {phase} subprocess failed (exit {return_code})")
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        outcomes = summary["outcomes"]
+        if summary["mode"] != phase or not isinstance(outcomes, list) or not outcomes:
+            raise ValueError("unrecognized batch summary")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"AI4S {phase} produced no usable summary at {summary_path}: {exc}") from exc
+    return outcomes
+
+
 def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
     """Batch engine: benchmark_batch.py (1 GPU) or run_multi_gpu_batch.sh (>1 GPU).
 
@@ -192,19 +205,58 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
         op_list.write_text("\n".join(op.name for op in selected) + "\n", encoding="utf-8")
         common = [sys.executable, str(batch),
                   "--operator-dir", str(args.tool_root / "operators"),
-                  "--operator-list", str(op_list),
                   "--device", "cuda", "--dtype", args.dtype,
                   "--accept-grade", args.accept_grade,
                   "--golden-dir", str(golden_dir), "--output-dir", str(out)] + bw
-        print(f"[batch] single-GPU batch for {len(selected)} operators", flush=True)
-        # Single pass: the graded run also times each execution, and batch splits
-        # that timing into the perf JSON. No separate performance pass.
-        rc_v = _run(common + ["--mode", "validate", "--accuracy-repeat", str(args.accuracy_repeat),
+        target = out / scope / "reports" / "cuda" / args.dtype
+        perf_dir = out / scope / "perf" / "cuda" / args.dtype
+        print(f"[batch] validating {len(selected)} operators on one GPU", flush=True)
+        rc_v = _run(common + ["--mode", "validate", "--operator-list", str(op_list),
+                              "--accuracy-repeat", str(args.accuracy_repeat),
                               "--accuracy-probe", str(args.accuracy_probe),
                               "--warmup", str(args.warmup),
                               "--execution-mode", args.execution_mode], pytorch, args.timeout)
-        print(f"[batch] single-pass exit={rc_v} "
-              f"(below-grade also exits 1; judge by perf files)", flush=True)
+        validation = _batch_outcomes(target / "validate.summary.json", "validate", rc_v)
+        passed = {row["op"] for row in validation
+                  if row.get("mode") == "validate" and row.get("status") == "success"}
+        if any(perf_dir.rglob("*.json")):
+            raise SystemExit("AI4S validate wrote perf JSONs. Update the mounted tool to a version "
+                             "that keeps validation timings in its accuracy JSONs.")
+
+        fixed_cases = None
+        if args.execution_mode == "cuda_graph":
+            table_path = pytorch / "fixed_graph_repeats.json"
+            try:
+                fixed_cases = json.loads(table_path.read_text(encoding="utf-8"))["cases"]
+                if not isinstance(fixed_cases, dict) or not fixed_cases:
+                    raise ValueError("empty or invalid fixed K table")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise SystemExit(f"cannot load the fixed K table at {table_path}: {exc}") from exc
+        eligible = [op for op in selected if op.stem in passed
+                    and (fixed_cases is None or op.stem in fixed_cases)]
+        print(f"[batch] validation exit={rc_v}. {len(passed)} passed validation; "
+              f"{len(eligible)} selected for performance.", flush=True)
+        if not eligible:
+            return 0
+
+        perf_list = out / "_performance_operator_list.txt"
+        perf_list.write_text("\n".join(op.name for op in eligible) + "\n", encoding="utf-8")
+        rc_p = _run(common + ["--mode", "performance", "--operator-list", str(perf_list),
+                              "--warmup", str(args.warmup), "--iterations", str(args.iterations),
+                              "--execution-mode", args.execution_mode], pytorch, args.timeout)
+        perf_outcomes = _batch_outcomes(target / args.execution_mode / "performance.summary.json",
+                                        "performance", rc_p)
+        successful = {row["op"] for row in perf_outcomes
+                      if row.get("mode") == "performance" and row.get("status") == "success"}
+        if fixed_cases is not None:
+            for op in successful:
+                result = json.loads((perf_dir / args.execution_mode / f"{op}.json").read_text(encoding="utf-8"))
+                entry = fixed_cases[op]
+                if (result.get("graph_repeats"), result.get("fixed_graph_case_id")) != (
+                        entry["graph_repeats"], entry["case_id"]):
+                    raise SystemExit(f"AI4S performance result for {op} does not match the fixed K table")
+        print(f"[batch] performance exit={rc_p}. {len(successful)}/{len(eligible)} succeeded.", flush=True)
+        return len(successful)
 
     # Count produced perf JSONs (batch exit code is not a reliable success signal).
     perf_files = list(out.glob("**/perf/cuda/*/*/*.json")) + list(out.glob("**/perf/cuda/*/*.json"))
