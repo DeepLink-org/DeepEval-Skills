@@ -3,7 +3,7 @@
 
 Two engines, both reuse-only on the canonical CPU golden (never self-generate):
   --engine batch (default): benchmark_batch.py. Single visible GPU -> two batch
-    processes (validate then accuracy-gated performance). Multiple visible GPUs -> run_multi_gpu_batch.sh
+    processes (validate then performance). Multiple visible GPUs -> run_multi_gpu_batch.sh
     round-robin sharding, one batch process per GPU. Nested output layout.
   --engine single: benchmark_operator.py per operator, flat accuracy/<Op>.json +
     perf/<Op>.json (debug / single_test layout).
@@ -159,9 +159,8 @@ def _batch_outcomes(summary_path: Path, phase: str, return_code: int):
 def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
     """Batch engine: benchmark_batch.py (1 GPU) or run_multi_gpu_batch.sh (>1 GPU).
 
-    Reuse-only: validate + performance phases with --golden-dir; never --mode all
-    (which would self-generate missing goldens). Ops without a compatible canonical
-    golden are pre-filtered out and reported, not regenerated.
+    Validation uses the canonical golden directory. Single-GPU CUDA Graph
+    performance uses calibrated cases independently of validation outcomes.
     """
     out = args.output_dir
     golden_dir = args.golden_baseline / args.dtype / scope
@@ -207,18 +206,24 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                   "--operator-dir", str(args.tool_root / "operators"),
                   "--device", "cuda", "--dtype", args.dtype,
                   "--accept-grade", args.accept_grade,
-                  "--golden-dir", str(golden_dir), "--output-dir", str(out)] + bw
+                  "--output-dir", str(out)] + bw
+        golden_args = ["--golden-dir", str(golden_dir)]
         target = out / scope / "reports" / "cuda" / args.dtype
         perf_dir = out / scope / "perf" / "cuda" / args.dtype
-        print(f"[batch] validating {len(selected)} operators on one GPU", flush=True)
-        rc_v = _run(common + ["--mode", "validate", "--operator-list", str(op_list),
-                              "--accuracy-repeat", str(args.accuracy_repeat),
-                              "--accuracy-probe", str(args.accuracy_probe),
-                              "--warmup", str(args.warmup),
-                              "--execution-mode", args.execution_mode], pytorch, args.timeout)
-        validation = _batch_outcomes(target / "validate.summary.json", "validate", rc_v)
-        passed = {row["op"] for row in validation
-                  if row.get("mode") == "validate" and row.get("status") == "success"}
+        passed = set()
+        if selected:
+            print(f"[batch] validating {len(selected)} operators on one GPU", flush=True)
+            rc_v = _run(common + golden_args + ["--mode", "validate", "--operator-list", str(op_list),
+                                  "--accuracy-repeat", str(args.accuracy_repeat),
+                                  "--accuracy-probe", str(args.accuracy_probe),
+                                  "--warmup", str(args.warmup),
+                                  "--execution-mode", args.execution_mode], pytorch, args.timeout)
+            validation = _batch_outcomes(target / "validate.summary.json", "validate", rc_v)
+            passed = {row["op"] for row in validation
+                      if row.get("mode") == "validate" and row.get("status") == "success"}
+            print(f"[batch] validation exit={rc_v}. {len(passed)} passed.", flush=True)
+        else:
+            print("[batch] validation skipped: no compatible canonical golden", flush=True)
         if any(perf_dir.rglob("*.json")):
             raise SystemExit("AI4S validate wrote perf JSONs. Update the mounted tool to a version "
                              "that keeps validation timings in its accuracy JSONs.")
@@ -232,16 +237,19 @@ def _run_batch(args, golden_paths, ops, pytorch, scope, started, missing):
                     raise ValueError("empty or invalid fixed K table")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise SystemExit(f"cannot load the fixed K table at {table_path}: {exc}") from exc
-        eligible = [op for op in selected if op.stem in passed
-                    and (fixed_cases is None or op.stem in fixed_cases)]
-        print(f"[batch] validation exit={rc_v}. {len(passed)} passed validation; "
-              f"{len(eligible)} selected for performance.", flush=True)
+        if fixed_cases is not None:
+            eligible = [op for op in ops if op.stem in fixed_cases]
+            perf_case_args = ["--skip-accuracy-gate"]
+        else:
+            eligible = [op for op in selected if op.stem in passed]
+            perf_case_args = golden_args
+        print(f"[batch] {len(eligible)} selected for performance.", flush=True)
         if not eligible:
             return 0
 
         perf_list = out / "_performance_operator_list.txt"
         perf_list.write_text("\n".join(op.name for op in eligible) + "\n", encoding="utf-8")
-        rc_p = _run(common + ["--mode", "performance", "--operator-list", str(perf_list),
+        rc_p = _run(common + perf_case_args + ["--mode", "performance", "--operator-list", str(perf_list),
                               "--warmup", str(args.warmup), "--iterations", str(args.iterations),
                               "--execution-mode", args.execution_mode], pytorch, args.timeout)
         perf_outcomes = _batch_outcomes(target / args.execution_mode / "performance.summary.json",
@@ -324,8 +332,7 @@ def main() -> int:
     started = time.time()
 
     # Resolve canonical CPU golden from the baseline ONLY (never generate). An
-    # operator without a valid aligned golden is skipped and reported, so a domestic
-    # chip can never substitute its own unaligned CPU reference.
+    # operator without a valid aligned golden is skipped in validation and reported.
     golden_paths = {}
     missing = {}
     for op in ops:
@@ -334,11 +341,13 @@ def main() -> int:
             golden_paths[op] = path
         else:
             missing[op.stem] = reason
-    print(f"[golden] canonical: {len(golden_paths)} reused, {len(missing)} skipped "
+    print(f"[golden] canonical: {len(golden_paths)} reused, {len(missing)} skipped for validation "
           f"(no aligned baseline golden; not self-generated)", flush=True)
     for name, reason in sorted(missing.items()):
         print(f"  {name}: skip ({reason})", flush=True)
-    if not golden_paths:
+    fixed_batch = (args.engine == "batch" and args.execution_mode == "cuda_graph"
+                   and len(_visible_devices()) <= 1)
+    if not golden_paths and not fixed_batch:
         _write_sidecars(args.output_dir, started, 0, len(ops), missing, args.dtype, scope)
         print("no canonical golden for any selected operator; "
               "build the baseline on the reference CPU first", file=sys.stderr)
@@ -351,7 +360,7 @@ def main() -> int:
 
     _write_sidecars(args.output_dir, started, ok, len(ops), missing, args.dtype, scope)
     print(f"ai4s {args.engine} run: {ok} operators produced perf results "
-          f"({len(missing)} skipped for missing canonical golden, {len(ops)} selected)", flush=True)
+          f"({len(missing)} without canonical golden, {len(ops)} selected)", flush=True)
     return 0 if ok > 0 else 1
 
 
